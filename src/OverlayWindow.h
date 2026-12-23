@@ -4,7 +4,11 @@
 #include <wrl/client.h>
 #include <atomic>
 #include <string>
+#include "PopupWindow.h"
 
+// Two things live here: the fullscreen D3D11/ImGui overlay, which since the
+// popups moved to windows of their own (PopupWindow.h) only ever shows the
+// settings menu, and the render loop that drives both.
 class OverlayWindow {
 public:
     static OverlayWindow& Get();
@@ -27,17 +31,8 @@ public:
     // request is counted, and the loop's first pass picks it up.
     void RequestRedraw();
 
-    // Says "a popup is probably about to be shown" - called by the worker when
-    // it starts on an event that can end in one. If the D3D device was released
-    // while idle, the render thread rebuilds it right away, in parallel with the
-    // worker's audio work (and, at the default debounce threshold of 2, while
-    // the worker still waits for the second roller tick), instead of only once
-    // ShowOSD has already been called. Cheap to call often: it does nothing
-    // while a device exists or a prewarm is already pending.
-    void RequestPrewarm();
-
 private:
-    OverlayWindow() = default;
+    OverlayWindow();
     ~OverlayWindow() = default;
 
     bool AddTrayIcon();
@@ -46,26 +41,35 @@ private:
     // kTraySlowMs) and refreshes the tooltip when that state flipped.
     void SyncTrayTimer();
 
-    // Takes the overlay in and out of DWM's composition path. A visible
+    // Takes the menu's window in and out of DWM's composition path. A visible
     // fullscreen layered TOPMOST window is composited over the whole desktop
     // every frame whether or not it has anything in it, and can keep fullscreen
-    // apps off the independent-flip path — so it stays hidden while idle.
+    // apps off the independent-flip path — so it stays hidden while the menu is closed.
     void SetOverlayVisible(bool visible);
 
-    // Draws and presents one frame. false = no usable device right now; the
-    // caller retries later.
+    // Brings the popup windows in line with these VisibleMask() bits: shows and
+    // redraws the ones that are up, hides the rest. Needs no device.
+    void UpdatePopups(unsigned visible);
+
+    // Draws and presents one frame of the settings menu. false = no usable
+    // device right now; the caller retries later.
     bool RenderFrame(bool hasContent);
 
-    // Runs once the overlay has stayed hidden for a while (see RunLoop):
-    // releases the D3D device with everything on it, compacts the heap and
-    // trims the working set, so the hours this app spends idle cost as little
-    // memory as possible. The next frame that shows something rebuilds it.
+    // Runs a while after the menu or the last popup went away (see RunLoop):
+    // releases the D3D device with everything on it (if the menu was open) and
+    // the popups' bitmap and fonts, compacts the heap and trims the working
+    // set, so the hours this app spends idle cost as little memory as possible.
+    // Whatever is shown next brings back only what it needs.
     void IdleCleanup();
 
     // Rebuilds the font atlas from the font files (plus the settings menu's
     // preview face when previewName is non-empty), uploads it, and then drops
     // every CPU-side copy of it. Requires an initialised DX11 backend.
     bool RebuildFonts(const std::string& previewName);
+
+    // The font file behind g_Config.fontFamily, "" if there is no usable one.
+    // Looked up again only when the family changes.
+    const std::string& ResolvedFontPath();
 
     // Tears down the D3D device and ImGui's DX11 backend (if there still is
     // one) and brings both back up on a fresh device: after IdleCleanup
@@ -86,19 +90,23 @@ private:
     bool m_isClickable = false;
     bool m_isVisible = false;
     bool m_dx11BackendReady = false;   // ImGui_ImplDX11_Init holds a live device
-    // ...and its shaders/font texture exist. Written only by the render
-    // thread; atomic so RequestPrewarm (worker) can read it without a message.
-    std::atomic<bool> m_deviceObjectsReady{false};
-    std::atomic<bool> m_prewarmRequested{false};
+    bool m_deviceObjectsReady = false; // ...and its shaders/font texture exist
     UINT m_bufferW = 0, m_bufferH = 0; // current back-buffer size, 0 = no swapchain
     std::string m_previewFontName;     // preview face currently in the atlas
     std::string m_resolvedFontFamily;  // g_Config.fontFamily that m_resolvedFontPath answers
     std::string m_resolvedFontPath;
 
+    // The popups, in no particular order. They share one canvas because they
+    // are drawn one at a time and keep no reference to it.
+    struct Popup { unsigned kind; PopupWindow window; };
+    Popup m_popups[4];
+    PopupCanvas m_popupCanvas;
+    bool m_popupsStale = false;        // draw them again on the next pass regardless
+
     // Render-loop state (RunLoop). Only the render thread touches these;
     // m_redrawRequests is the one field other threads write.
     std::atomic<unsigned> m_redrawRequests{0};
-    int m_framesOwed = 0;              // frames still to draw before going quiet
+    int m_framesOwed = 0;              // menu frames still to draw before going quiet
     int m_unpacedFrames = 0;           // next N frames follow without kFrameIntervalMs
     ULONGLONG m_nextFrameAt = 0;       // GetTickCount64 pacing for those frames
     ULONGLONG m_lastFrameAt = 0;

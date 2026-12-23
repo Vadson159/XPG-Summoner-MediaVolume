@@ -20,9 +20,10 @@ struct MonitorInfo {
 // selection.
 //
 // DDC/CI round-trips talk to the monitor over the video cable and can take
-// hundreds of milliseconds each, so nothing here may run on the UI thread —
-// the low-level keyboard hook lives there and Windows silently unhooks it if it
-// stalls. Everything is driven from the MTA worker thread instead.
+// hundreds of milliseconds each, so nothing here may run on the UI thread, which
+// draws the OSD, nor on the worker thread, which answers the volume roller.
+// Everything is driven from the display thread instead (InputHook::WorkerLoop
+// starts it when needed), which also keeps two calls from ever overlapping.
 namespace DisplayControl {
 
 // queryInputs=false skips all DDC/CI traffic and returns just the GDI-level
@@ -35,7 +36,7 @@ bool Matches(const MonitorInfo& monitor, const std::string& match);
 
 bool SetMonitorInput(const std::string& match, int vcpValue, std::string* outError);
 
-// Worker only. If any active HDR display is enabled, turn HDR off; otherwise
+// Display thread only. If any active HDR display is enabled, turn HDR off; otherwise
 // turn it on for all capable displays. Reads Windows state on each invocation
 // and verifies writes. Reports unsupported displays/errors through outReport.
 bool ToggleHdr(std::string* outReport);

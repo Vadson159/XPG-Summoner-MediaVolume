@@ -67,6 +67,7 @@ target_link_libraries(imgui PUBLIC d3d11 dwmapi)
 add_executable(SmartVolumeMixer WIN32
     src/main.cpp
     src/OverlayWindow.cpp src/OverlayWindow.h
+    src/PopupWindow.cpp src/PopupWindow.h
     src/ImGuiDx11Shaders.cpp
     src/AudioManager.cpp src/AudioManager.h
     src/AudioDevices.cpp src/AudioDevices.h
@@ -74,6 +75,7 @@ add_executable(SmartVolumeMixer WIN32
     src/AmdDdcSideChannel.cpp src/AmdDdcSideChannel.h src/AmdAdl.h
     src/QuickActions.cpp src/QuickActions.h
     src/InputHook.cpp src/InputHook.h src/MuteHdrHotkey.h src/HdrHotkey.h
+    src/OnDemandThread.h
     src/Config.cpp src/Config.h
     src/Autostart.cpp src/Autostart.h
     src/UIManager.cpp src/UIManager.h
@@ -93,15 +95,15 @@ target_link_libraries(SmartVolumeMixer PRIVATE
     psapi
     dxva2      # DDC/CI monitor configuration (SetVCPFeature)
     user32
+    gdi32      # the popups' text (PopupWindow.cpp)
     windowsapp # C++/WinRT (SMTC); also pinned by a pragma in AudioManager.cpp
 )
 
 target_compile_definitions(SmartVolumeMixer PRIVATE UNICODE _UNICODE)
 
-# Delay-loaded: d3d11.dll is only needed once something is drawn (the device
-# is created by the first frame, see OverlayWindow::Create), so a session that
-# never shows the OSD never maps it - nor dxgi/dxcore and the driver stack
-# behind it. Never FreeLibrary'd once loaded.
+# Delay-loaded: d3d11.dll is only needed by the settings menu (the popups are
+# plain GDI, see PopupWindow.h), so a session that never opens it never maps it -
+# nor dxgi/dxcore and the driver stack behind it. Never FreeLibrary'd once loaded.
 if(MSVC)
     target_link_options(SmartVolumeMixer PRIVATE "/DELAYLOAD:d3d11.dll")
     # Only the quick actions need these: dxva2 (DDC/CI monitor input),
@@ -124,6 +126,24 @@ if(BUILD_TESTING)
     add_executable(MuteHdrHotkeyTests tests/MuteHdrHotkeyTests.cpp)
     target_include_directories(MuteHdrHotkeyTests PRIVATE src)
     add_test(NAME MuteHdrHotkeyTests COMMAND MuteHdrHotkeyTests)
+
+    add_executable(OnDemandThreadTests tests/OnDemandThreadTests.cpp)
+    target_include_directories(OnDemandThreadTests PRIVATE src)
+    target_link_libraries(OnDemandThreadTests PRIVATE ole32)
+    add_test(NAME OnDemandThreadTests COMMAND OnDemandThreadTests)
+
+    add_executable(PopupWindowTests tests/PopupWindowTests.cpp src/PopupWindow.cpp)
+    target_include_directories(PopupWindowTests PRIVATE src)
+    target_compile_definitions(PopupWindowTests PRIVATE UNICODE _UNICODE)
+    target_link_libraries(PopupWindowTests PRIVATE gdi32 user32)
+    add_test(NAME PopupWindowTests COMMAND PopupWindowTests)
+
+    add_executable(AudioManagerTests tests/AudioManagerTests.cpp src/AudioManager.cpp src/Config.cpp)
+    target_include_directories(AudioManagerTests PRIVATE src)
+    target_compile_definitions(AudioManagerTests PRIVATE UNICODE _UNICODE)
+    target_link_libraries(AudioManagerTests PRIVATE nlohmann_json::nlohmann_json ole32 windowsapp)
+    add_test(NAME AudioManagerTests COMMAND AudioManagerTests)
+    set_tests_properties(AudioManagerTests PROPERTIES SKIP_RETURN_CODE 77) # no output device
 
     add_executable(AutostartTests tests/AutostartTests.cpp src/Autostart.cpp)
     target_include_directories(AutostartTests PRIVATE src)

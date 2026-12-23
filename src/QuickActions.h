@@ -20,9 +20,12 @@
 //     screen and points the default audio output at the configured DAC.
 //
 // Every mutating method here talks to COM/WASAPI or the monitor driver and is
-// therefore called only from the InputHook MTA worker thread (see the SEH
-// wrappers in InputHook.cpp). The const accessors are cheap and mutex-guarded
-// so the settings menu can read state from the UI thread.
+// therefore called only through the SEH wrappers in InputHook.cpp: the sample
+// rate on the InputHook MTA worker thread, everything about the monitors on the
+// display thread, which that worker starts for as long as there is something to
+// do (a swap takes seconds, and the volume keys must not wait for it). The const
+// accessors are cheap and mutex-guarded so the settings menu can read state from
+// the UI thread.
 class QuickActions {
 public:
     static QuickActions& Get();
@@ -33,15 +36,17 @@ public:
 
     // --- Worker thread only ---------------------------------------------
     void SampleRateAction(int arg);  // 0 = toggle, 1 = restore normal, 2 = force lower
-    void DisplayAction(int arg);     // 0 = toggle, 1 = force PC, 2 = force console
-    void HdrAction();                // default Win + H + Mute: Windows HDR
-    void MonitorHdrEffectAction();   // default Mute + H: LG HDR Effect / previous preset
-    void RefreshMonitors();
     void ProcessTimers();            // fires the auto-revert / reminder
     void OnShutdown();               // restores the rate if configured to
 
     bool HasTimer() const;
     std::chrono::steady_clock::time_point NextDeadline() const;
+
+    // --- Display thread only (never two at once) --------------------------
+    void DisplayAction(int arg);     // 0 = toggle, 1 = force PC, 2 = force console
+    void HdrAction();                // default Win + H + Mute: Windows HDR
+    void MonitorHdrEffectAction();   // default Mute + H: LG HDR Effect / previous preset
+    void RefreshMonitors();
 
     // --- Any thread ------------------------------------------------------
     bool IsSampleRateLowered() const;
@@ -52,7 +57,8 @@ public:
     std::vector<MonitorInfo> Monitors() const;
     bool MonitorsScanned() const;
 
-    // Fires on the worker thread; UIManager turns it into an on-screen notice.
+    // Fires on the thread that ran the action (worker or display thread);
+    // UIManager turns it into an on-screen notice.
     std::function<void(const std::string& text, bool isError)> OnNotice;
 
     static std::string FormatHz(int hz);
@@ -85,7 +91,7 @@ private:
     // each one back exactly instead of sweeping everything onto whichever
     // monitor is primary at the time (which would also drag along windows
     // that were already on the second monitor before the swap started).
-    // Worker thread only — both EnterConsoleMode and EnterPcMode run there.
+    // Display thread only — both EnterConsoleMode and EnterPcMode run there.
     std::vector<DisplayControl::MovedWindowState> m_movedWindows;
 
     std::vector<MonitorInfo> m_monitors;

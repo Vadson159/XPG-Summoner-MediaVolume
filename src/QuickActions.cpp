@@ -44,6 +44,17 @@ static void RefreshSettingsAppCache() {
     CloseHandle(snap);
 }
 
+// Changes the runtime state kept in g_Config and writes it out. The sample rate
+// does this on the worker thread, the monitor actions on the display thread:
+// the lock keeps one from saving a string the other is halfway through changing.
+template <class Edit>
+static void Persist(Edit&& edit) {
+    static std::mutex mutex;
+    std::lock_guard<std::mutex> lock(mutex);
+    edit();
+    g_Config.Save();
+}
+
 QuickActions& QuickActions::Get() {
     static QuickActions instance;
     return instance;
@@ -86,9 +97,10 @@ void QuickActions::MonitorHdrEffectAction() {
     if (enable) {
         // Save BEFORE changing the monitor so a restart still restores the
         // user's actual previous preset, including changes made in its OSD.
-        g_Config.hdrEffectPreviousMode = current;
-        g_Config.hdrEffectMonitorId = target.deviceId;
-        g_Config.Save();
+        Persist([&] {
+            g_Config.hdrEffectPreviousMode = current;
+            g_Config.hdrEffectMonitorId = target.deviceId;
+        });
     }
     const int previous = g_Config.hdrEffectMonitorId == target.deviceId
         ? g_Config.hdrEffectPreviousMode : 0x2D;
@@ -250,11 +262,12 @@ bool QuickActions::LowerRate() {
             m_deviceLabel = device.name;
         }
         ClearTimers();
-        g_Config.srActive = false;
-        g_Config.srSavedHz = 0;
-        g_Config.srRevertAtUnix = 0;
-        g_Config.srActiveDeviceId.clear();
-        g_Config.Save();
+        Persist([] {
+            g_Config.srActive = false;
+            g_Config.srSavedHz = 0;
+            g_Config.srRevertAtUnix = 0;
+            g_Config.srActiveDeviceId.clear();
+        });
         std::string msg = device.name + "\nback to " + FormatHz(normal);
         if (!appliedLive) msg += "\n(stored only - " + error + ")";
         Notify(msg, !appliedLive);
@@ -283,11 +296,12 @@ bool QuickActions::LowerRate() {
     }
     ArmTimers(revertSeconds);
 
-    g_Config.srActive = true;
-    g_Config.srSavedHz = savedHz;
-    g_Config.srRevertAtUnix = revertAtUnix;
-    g_Config.srActiveDeviceId = ToUtf8(device.id);
-    g_Config.Save();
+    Persist([&] {
+        g_Config.srActive = true;
+        g_Config.srSavedHz = savedHz;
+        g_Config.srRevertAtUnix = revertAtUnix;
+        g_Config.srActiveDeviceId = ToUtf8(device.id);
+    });
 
     std::string message = device.name + "\n" + FormatHz(savedHz) + " -> " + FormatHz(target);
     if (revertSeconds > 0) message += "\nback automatically in " + FormatDuration(revertSeconds);
@@ -350,11 +364,12 @@ bool QuickActions::RestoreRate() {
     }
     ClearTimers();
 
-    g_Config.srActive = false;
-    g_Config.srSavedHz = 0;
-    g_Config.srRevertAtUnix = 0;
-    g_Config.srActiveDeviceId.clear();
-    g_Config.Save();
+    Persist([] {
+        g_Config.srActive = false;
+        g_Config.srSavedHz = 0;
+        g_Config.srRevertAtUnix = 0;
+        g_Config.srActiveDeviceId.clear();
+    });
 
     std::string msg = label + "\nrestored to " + FormatHz(target);
     if (!appliedLive) msg += "\n(stored only - " + error + ")";
@@ -500,9 +515,8 @@ bool QuickActions::EnterConsoleMode() {
 
     // Remember where the sound was going so PC mode can put it back.
     std::wstring previousAudio;
-    if (!g_Config.swapAudioConsole.empty() && AudioDevices::GetDefaultRenderDeviceId(previousAudio)) {
-        g_Config.swapSavedAudioId = ToUtf8(previousAudio);
-    }
+    const bool savePreviousAudio =
+        !g_Config.swapAudioConsole.empty() && AudioDevices::GetDefaultRenderDeviceId(previousAudio);
 
     // Snapshotted BEFORE SetPrimaryMonitor, while the desktop's coordinate
     // origin still matches what it will be again once EnterPcMode flips
@@ -569,8 +583,10 @@ bool QuickActions::EnterConsoleMode() {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_consoleMode = true;
     }
-    g_Config.swapConsoleMode = true;
-    g_Config.Save();
+    Persist([&] {
+        if (savePreviousAudio) g_Config.swapSavedAudioId = ToUtf8(previousAudio);
+        g_Config.swapConsoleMode = true;
+    });
 
     Notify("Console mode\n" + report, anyError);
     return !anyError;
@@ -683,8 +699,7 @@ bool QuickActions::EnterPcMode() {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_consoleMode = false;
     }
-    g_Config.swapConsoleMode = false;
-    g_Config.Save();
+    Persist([] { g_Config.swapConsoleMode = false; });
 
     Notify("PC mode\n" + report, anyError);
     return !anyError;

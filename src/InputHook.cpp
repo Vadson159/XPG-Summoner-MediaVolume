@@ -1,6 +1,7 @@
 #include "InputHook.h"
 #include "Config.h"
 #include "AudioManager.h"
+#include "OnDemandThread.h"
 #include "QuickActions.h"
 #include "Perf.h"
 
@@ -10,7 +11,9 @@
 // with catch(...). If that propagates it kills the whole process WITH the
 // keyboard hook still notionally owned by us, so the mute key stops being
 // intercepted and Windows mutes the entire system. These thin SEH wrappers
-// contain the fault: the bad call returns "no-op" and the thread survives.
+// contain the fault: the bad call returns "no-op" and the thread survives. The
+// volume calls also forget the sessions they were reusing, so the next tick
+// looks them up again instead of running into the same pointer.
 //
 // SEH (__try/__except) cannot live in a function that also unwinds C++ objects,
 // so each wrapper is standalone and owns no locals with destructors.
@@ -19,6 +22,7 @@ static bool SafeChangeVolume(bool up, bool largeStep, float& outVol, std::string
     __try {
         return AudioManager::Get().ChangeVolume(up, largeStep, outVol, *outName, secondaryGroup, steps);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
+        AudioManager::AbandonVolumeTargets();
         return false;
     }
 }
@@ -34,7 +38,24 @@ static bool SafeChangeVolumeForApp(const char* appName, bool up, bool largeStep,
     __try {
         return ChangeVolumeForAppInner(appName, up, largeStep, outVol, steps);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
+        AudioManager::AbandonVolumeTargets();
         return false;
+    }
+}
+
+static void SafePrepareVolume(const std::string& appName, bool secondaryGroup) {
+    __try {
+        AudioManager::Get().PrepareVolume(appName, secondaryGroup);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        AudioManager::AbandonVolumeTargets();
+    }
+}
+
+static void SafeReleaseVolumeTargets() {
+    __try {
+        AudioManager::ReleaseVolumeTargets();
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        AudioManager::AbandonVolumeTargets();
     }
 }
 
@@ -127,6 +148,15 @@ static void SafeMonitorHdrEffectAction() {
         QuickActions::Get().MonitorHdrEffectAction();
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
+}
+
+// Everything that drives the monitors (event types 6-9). Runs on the display
+// thread, see WorkerLoop.
+static void RunDisplayEvent(int type, int arg) {
+    if (type == 6) SafeDisplayAction(arg);
+    else if (type == 7) SafeRefreshMonitors();
+    else if (type == 8) SafeHdrAction();
+    else if (type == 9) SafeMonitorHdrEffectAction();
 }
 
 // Tag our replay/masking events so they pass through without re-entering the
@@ -487,6 +517,14 @@ LRESULT CALLBACK InputHook::LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARA
 void InputHook::WorkerLoop() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
+    // The monitor actions take from a few hundred ms up to several seconds (the
+    // way back to the PC waits for the display link), and on this thread they
+    // used to hold up the roller and the Mute key for all of it. They get a
+    // thread for as long as they run - one for all four kinds, because they
+    // share the monitor's DDC/CI bus and the display configuration and must
+    // never overlap.
+    OnDemandThread displayThread;
+
     int accumulatedTicks = 0;
     bool debounceActive = false;
     bool isStreaming = false;
@@ -553,19 +591,7 @@ void InputHook::WorkerLoop() {
             PERF_ONLY(Perf::osdSeriesStart.store(0);) // the series never fired
         }
 
-        // Volume, track info and the quick actions (notice popup) can all end
-        // in something on screen; play/pause (1, 4) and the menu toggle (2,
-        // drawn on the very next frame regardless) do not need the head start.
-        if (OnPopupLikely) {
-            for (const HookEvent& pev : events) {
-                if (pev.type == 0 || pev.type == 3 || pev.type == 5 || pev.type == 6 ||
-                    pev.type == 8 || pev.type == 9) {
-                    OnPopupLikely();
-                    break;
-                }
-            }
-        }
-
+        const HookEvent* lastTick = nullptr;
         for (size_t i = 0; i < events.size(); ++i) {
             const HookEvent& ev = events[i];
             if (ev.type == 1) {
@@ -583,14 +609,8 @@ void InputHook::WorkerLoop() {
                 if (SafeGetTrackInfo(&track) && OnTrackInfoRequested) OnTrackInfoRequested(track);
             } else if (ev.type == 5) {
                 SafeSampleRateAction(ev.actionArg);
-            } else if (ev.type == 6) {
-                SafeDisplayAction(ev.actionArg);
-            } else if (ev.type == 7) {
-                SafeRefreshMonitors();
-            } else if (ev.type == 8) {
-                SafeHdrAction();
-            } else if (ev.type == 9) {
-                SafeMonitorHdrEffectAction();
+            } else if (ev.type >= 6 && ev.type <= 9) {
+                displayThread.Post([type = ev.type, arg = ev.actionArg] { RunDisplayEvent(type, arg); });
             } else if (ev.type == 0) {
                 // A noisy roller nudge often lands several identical ticks in a
                 // single wake-up. They are folded into one run here and applied
@@ -600,6 +620,7 @@ void InputHook::WorkerLoop() {
                 int run = 1;
                 while (i + run < events.size() && SameVolumeTick(events[i + run], ev)) ++run;
                 i += run - 1;
+                lastTick = &ev;
 
                 // Determine if this is per-app or global volume
                 bool isPerApp = (ev.bindingIndex >= 0 && ev.bindingIndex < (int)g_Config.appBindings.size());
@@ -660,6 +681,17 @@ void InputHook::WorkerLoop() {
             }
         }
 
+        // Look up the sessions the next tick will want now, while nobody is
+        // waiting: the first tick of a debounced nudge has only been counted so
+        // far, and later ones have already been applied and shown. Finding them
+        // after a pause takes 3-6 ms.
+        if (lastTick) {
+            std::string app;
+            if (lastTick->bindingIndex >= 0 && lastTick->bindingIndex < (int)g_Config.appBindings.size())
+                app = g_Config.appBindings[lastTick->bindingIndex].targetApp;
+            SafePrepareVolume(app, lastTick->secondaryGroup);
+        }
+
         // Now check for timeouts for the NEXT iteration
         now = std::chrono::steady_clock::now();
         if (isStreaming && std::chrono::duration_cast<std::chrono::milliseconds>(now - lastStreamTick).count() >= streamTimeoutMs) {
@@ -669,9 +701,13 @@ void InputHook::WorkerLoop() {
             debounceActive = false;
             accumulatedTicks = 0;
         }
+        if (!isStreaming && !debounceActive) SafeReleaseVolumeTargets(); // the scroll is over
 
         SafeProcessTimers();
     }
+
+    // A swap that is under way is finished, not abandoned halfway.
+    displayThread.Stop();
 
     // Last chance to hand the DAC its normal sample rate back. This runs before
     // CoUninitialize so the restore still has a live MTA apartment, and it is

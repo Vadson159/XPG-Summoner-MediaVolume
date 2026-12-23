@@ -7,20 +7,25 @@
 #include <map>
 #include <vector>
 #include "Autostart.h"
+#include "PopupWindow.h"
 
 class UIManager {
 public:
     static UIManager& Get();
 
     ImFont* fontNormal = nullptr;
-    ImFont* fontLarge = nullptr;
     ImFont* fontPreview = nullptr; // For real-time preview
 
     std::map<std::string, std::string> systemFonts;
     std::vector<std::string> fontNames;
 
     void Initialize();
-    void Render();
+    void Render(); // the settings menu; the popups are not ImGui (see BuildPopup)
+
+    // Describes one popup (a single kUi* bit other than kUiMenu) as it should
+    // look right now. The caller fills in the font file. Takes m_uiMutex, so
+    // never call it from inside Render().
+    PopupContent BuildPopup(unsigned kind);
 
     // Enumerating every installed font costs a registry sweep and a few hundred
     // string allocations that only the font picker in the settings menu ever
@@ -49,8 +54,7 @@ public:
     // What is on screen right now, one bit per element. The render loop only
     // draws when this - or the content behind it, see OverlayWindow::
     // RequestRedraw - changes, so a popup that just sits there for its 2.5 s
-    // costs a few frames instead of one every 16 ms. Read without m_uiMutex,
-    // like HasActiveUI.
+    // is drawn once. Read without m_uiMutex, like HasActiveUI.
     enum : unsigned { kUiMenu = 1, kUiOsd = 2, kUiTrack = 4, kUiMute = 8, kUiNotice = 16 };
     unsigned VisibleMask() const;
     // Milliseconds until the next timed popup disappears; INFINITE if none is up.
@@ -102,9 +106,6 @@ private:
     Autostart::State m_autostartState = Autostart::State::Disabled;
     std::string m_autostartOtherPath;
 
-    void RenderOSD();
-    void RenderMuteOSD();
-    void RenderNotice();
     void RenderMenu();
     void RenderHdrTab();
     void RenderSampleRateTab();

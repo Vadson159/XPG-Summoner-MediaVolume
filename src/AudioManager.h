@@ -32,6 +32,19 @@ public:
     bool ChangeVolumeForApp(const std::string& appName, bool up, bool largeStep, float& outVol,
                             int steps = 1);
 
+    // Both volume calls above find their sessions once and reuse them for the
+    // rest of the scroll (see VolumeTargetCache in the .cpp). This looks them up
+    // ahead of the next tick, on the calling thread, unless that was done a
+    // moment ago. An empty appName means the whitelist group.
+    void PrepareVolume(const std::string& appName, bool secondaryGroup);
+
+    // Lets go of those sessions once the scroll is over.
+    static void ReleaseVolumeTargets();
+
+    // For a call that faulted: forgets the sessions WITHOUT releasing them, as
+    // one of the pointers is what just raised the access violation.
+    static void AbandonVolumeTargets();
+
     // Toggle mute for a single app by process name. Returns true if found.
     // outMuted = new mute state, outVol = current volume level.
     bool ToggleMuteForApp(const std::string& appName, bool& outMuted, float& outVol);
@@ -49,8 +62,8 @@ public:
     // Toggle play/pause for a single app by process name via SMTC
     bool TogglePlayPauseForApp(const std::string& appName);
 
-    // Drops the per-thread WASAPI cache built by GetSessionEnumerator and the
-    // cached SMTC session manager. MUST be called on a thread before that
+    // Drops the per-thread WASAPI caches (the chain built by GetSessionEnumerator,
+    // the volume targets) and the cached SMTC session manager. MUST be called on a thread before that
     // thread calls CoUninitialize — the cached interface pointers belong to its
     // apartment, and releasing them after COM has been torn down is undefined.
     static void ReleaseThreadCache();
@@ -68,6 +81,11 @@ private:
 
     // Helper to get session enumerator
     bool GetSessionEnumerator(Microsoft::WRL::ComPtr<IAudioSessionEnumerator>& outSessEnum);
+
+    // One volume tick, on the whitelist group or (appName not empty) one app.
+    bool StepVolume(const std::string& appName, bool secondaryGroup, bool up, bool largeStep, int steps,
+                    float& outVol, std::string* outAppName);
+    bool CollectVolumeTargets(const std::string& appName, bool secondaryGroup);
 
     std::string GetProcessName(DWORD pid);
 

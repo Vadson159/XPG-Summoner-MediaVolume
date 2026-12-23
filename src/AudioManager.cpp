@@ -32,8 +32,8 @@ namespace {
 //
 // The device enumerator and the session manager are long-lived objects, so they
 // are kept; only the session enumerator — a *snapshot* of the session list — is
-// still taken fresh on every call, so an app that starts playing is picked up
-// exactly as before.
+// taken fresh on every call. (A volume tick does not even need that much: see
+// VolumeTargetCache below.)
 //
 // The cache is thread_local, and that is what preserves the apartment rule the
 // original per-call construction existed for: a pointer built on the STA main
@@ -64,6 +64,40 @@ thread_local SessionChainCache t_chain;
 // still points at the old device is dropped at once instead of lingering out
 // the rest of its TTL.
 std::atomic<unsigned> g_deviceGeneration{1};
+
+// --- Volume targets of the current scroll ----------------------------------
+// Listing the sessions and asking each one whose it is was most of what a tick
+// cost (~1.7 of ~2 ms), and the ticks of one scroll all want the same answer.
+// The matching sessions are therefore kept, and a tick is one Get and one Set
+// on each (~0.1 ms). The level itself is never cached.
+//
+// Short-lived on purpose: an app that starts playing in the middle of a scroll
+// is noticed within kTargetsTtlMs. The worker refreshes the list between ticks
+// once it is half that old (PrepareVolume), so a tick does not normally wait
+// for it, and drops it when the scroll ends (ReleaseVolumeTargets) rather than
+// hold on to other apps' sessions while idle.
+constexpr ULONGLONG kTargetsTtlMs = 500;
+
+struct VolumeTarget {
+    ComPtr<ISimpleAudioVolume> volume;
+    std::string procName;
+};
+
+struct VolumeTargetCache {
+    std::vector<VolumeTarget> list; // may be empty: "no such app" is an answer too
+    std::string appName;            // what it was collected for
+    bool secondaryGroup = false;
+    ULONGLONG collectedAtMs = 0;    // 0 = never, or known to be out of date
+    unsigned generation = 0;
+
+    bool Fresh(const std::string& app, bool secondary, ULONGLONG maxAgeMs) const {
+        return collectedAtMs != 0 && GetTickCount64() - collectedAtMs <= maxAgeMs &&
+               generation == g_deviceGeneration.load(std::memory_order_relaxed) &&
+               secondaryGroup == secondary && appName == app;
+    }
+};
+
+thread_local VolumeTargetCache t_targets; // thread_local for the same reason as t_chain
 
 // --- Per-thread SMTC manager cache -----------------------------------------
 // GlobalSystemMediaTransportControlsSessionManager::RequestAsync() is an
@@ -141,7 +175,19 @@ void AudioManager::Shutdown() {
     CoUninitialize();
 }
 
+void AudioManager::ReleaseVolumeTargets() {
+    t_targets.collectedAtMs = 0;
+    t_targets.list.clear();
+}
+
+void AudioManager::AbandonVolumeTargets() {
+    t_targets.collectedAtMs = 0;
+    new std::vector<VolumeTarget>(std::move(t_targets.list)); // leaked on purpose
+    t_targets.list.clear();
+}
+
 void AudioManager::ReleaseThreadCache() {
+    ReleaseVolumeTargets();
     t_chain.Reset();
     t_smtcManager = nullptr;
 }
@@ -246,16 +292,16 @@ static float SteppedVolume(float current, bool up, bool largeStep, int steps) {
     return newVol;
 }
 
-bool AudioManager::ChangeVolume(bool up, bool largeStep, float& outLastVol, std::string& outAppName,
-                                bool secondaryGroup, int steps) {
-    PERF_SCOPE("audio.ChangeVolume");
+bool AudioManager::CollectVolumeTargets(const std::string& appName, bool secondaryGroup) {
+    PERF_SCOPE("audio.CollectVolumeTargets");
+    ReleaseVolumeTargets();
+    const unsigned generation = g_deviceGeneration.load(std::memory_order_relaxed);
+
     ComPtr<IAudioSessionEnumerator> pSessEnum;
     if (!GetSessionEnumerator(pSessEnum)) return false;
 
     int count = 0;
     pSessEnum->GetCount(&count);
-
-    bool found = false;
 
     for (int i = 0; i < count; ++i) {
         ComPtr<IAudioSessionControl> pControl;
@@ -268,62 +314,67 @@ bool AudioManager::ChangeVolume(bool up, bool largeStep, float& outLastVol, std:
         pControl2->GetProcessId(&pid);
 
         const std::string& procName = ProcessNameLower(pid);
-
-        if (!ProcessInGroup(procName, secondaryGroup)) continue;
+        const bool wanted = appName.empty() ? ProcessInGroup(procName, secondaryGroup)
+                                            : _stricmp(procName.c_str(), appName.c_str()) == 0;
+        if (!wanted) continue;
 
         ComPtr<ISimpleAudioVolume> pVolume;
         if (FAILED(pControl2.As(&pVolume))) continue;
-
-        float currentVol = 0.0f;
-        pVolume->GetMasterVolume(&currentVol);
-
-        const float newVol = SteppedVolume(currentVol, up, largeStep, steps);
-
-        pVolume->SetMasterVolume(newVol, nullptr);
-        outLastVol = newVol;
-        outAppName = procName;
-        found = true;
+        t_targets.list.push_back({ std::move(pVolume), procName });
     }
 
-    return found;
+    t_targets.appName = appName;
+    t_targets.secondaryGroup = secondaryGroup;
+    t_targets.generation = generation;
+    t_targets.collectedAtMs = GetTickCount64();
+    return true;
+}
+
+void AudioManager::PrepareVolume(const std::string& appName, bool secondaryGroup) {
+    if (!t_targets.Fresh(appName, secondaryGroup, kTargetsTtlMs / 2)) CollectVolumeTargets(appName, secondaryGroup);
+}
+
+bool AudioManager::StepVolume(const std::string& appName, bool secondaryGroup, bool up, bool largeStep, int steps,
+                              float& outVol, std::string* outAppName) {
+    PERF_SCOPE("audio.ChangeVolume");
+    // The second attempt is for a list kept from an earlier tick whose sessions
+    // have all gone away since.
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const bool reused = t_targets.Fresh(appName, secondaryGroup, kTargetsTtlMs);
+        if (!reused && !CollectVolumeTargets(appName, secondaryGroup)) return false;
+
+        bool found = false, lost = false;
+        for (const VolumeTarget& target : t_targets.list) {
+            float currentVol = 0.0f;
+            if (FAILED(target.volume->GetMasterVolume(&currentVol))) {
+                lost = true;
+                continue;
+            }
+            const float newVol = SteppedVolume(currentVol, up, largeStep, steps);
+            if (FAILED(target.volume->SetMasterVolume(newVol, nullptr))) {
+                lost = true;
+                continue;
+            }
+            outVol = newVol;
+            if (outAppName) *outAppName = target.procName;
+            found = true;
+        }
+
+        if (lost) t_targets.collectedAtMs = 0; // look again before the next tick
+        if (found || !lost || !reused) return found;
+    }
+    return false;
+}
+
+bool AudioManager::ChangeVolume(bool up, bool largeStep, float& outLastVol, std::string& outAppName,
+                                bool secondaryGroup, int steps) {
+    return StepVolume({}, secondaryGroup, up, largeStep, steps, outLastVol, &outAppName);
 }
 
 bool AudioManager::ChangeVolumeForApp(const std::string& appName, bool up, bool largeStep, float& outVol,
                                       int steps) {
-    ComPtr<IAudioSessionEnumerator> pSessEnum;
-    if (!GetSessionEnumerator(pSessEnum)) return false;
-
-    int count = 0;
-    pSessEnum->GetCount(&count);
-
-    bool found = false;
-
-    for (int i = 0; i < count; ++i) {
-        ComPtr<IAudioSessionControl> pControl;
-        if (FAILED(pSessEnum->GetSession(i, &pControl))) continue;
-
-        ComPtr<IAudioSessionControl2> pControl2;
-        if (FAILED(pControl.As(&pControl2))) continue;
-
-        DWORD pid = 0;
-        pControl2->GetProcessId(&pid);
-
-        if (_stricmp(ProcessNameLower(pid).c_str(), appName.c_str()) != 0) continue;
-
-        ComPtr<ISimpleAudioVolume> pVolume;
-        if (FAILED(pControl2.As(&pVolume))) continue;
-
-        float currentVol = 0.0f;
-        pVolume->GetMasterVolume(&currentVol);
-
-        const float newVol = SteppedVolume(currentVol, up, largeStep, steps);
-
-        pVolume->SetMasterVolume(newVol, nullptr);
-        outVol = newVol;
-        found = true;
-    }
-
-    return found;
+    if (appName.empty()) return false; // a binding without a target, not "the whitelist"
+    return StepVolume(appName, false, up, largeStep, steps, outVol, nullptr);
 }
 
 bool AudioManager::ToggleMuteForApp(const std::string& appName, bool& outMuted, float& outVol) {

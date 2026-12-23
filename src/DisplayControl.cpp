@@ -461,7 +461,7 @@ bool ToggleHdr(std::string* outReport) {
             // A driver may acknowledge the write before the mode has settled.
             bool verified = false;
             for (int attempt = 0; attempt < 10; ++attempt) {
-                if (attempt > 0) Sleep(200); // worker only, never blocks the hook
+                if (attempt > 0) Sleep(200); // display thread only, holds up nobody
                 if (ReadHdrState(display) == ERROR_SUCCESS && display.enabled == enable) {
                     verified = true;
                     break;
@@ -547,8 +547,8 @@ void RestoreWindows(const std::vector<MovedWindowState>& moved) {
     // override the SetWindowPlacement above a moment later, landing back on
     // whichever monitor they think is "current" instead of where we just put
     // them. A short wait plus a second identical pass gives our placement the
-    // last word in that race, at the cost of ~200ms on the worker thread
-    // (harmless here - this only ever runs on the MTA worker, never the hook).
+    // last word in that race, at the cost of ~200ms on the display thread
+    // (harmless here - nothing else waits for that thread).
     if (!moved.empty()) {
         Sleep(200);
         for (const auto& w : moved) {

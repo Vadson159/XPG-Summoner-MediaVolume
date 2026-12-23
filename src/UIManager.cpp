@@ -111,7 +111,6 @@ void UIManager::Initialize() {
     InputHook::Get().OnVolumeChanged = [this](float vol, const std::string& appName) { ShowOSD(vol, appName); };
     InputHook::Get().OnMenuToggled = [this]() { ToggleMenu(); };
     InputHook::Get().OnTrackInfoRequested = [this](const std::string& track) { ShowTrackInfo(track); };
-    InputHook::Get().OnPopupLikely = []() { OverlayWindow::Get().RequestPrewarm(); };
     InputHook::Get().OnKeyCaptured = [this](int vk, int type) { 
         std::lock_guard<std::mutex> lock(m_uiMutex);
         if (type == 0) {
@@ -288,124 +287,59 @@ void UIManager::Render() {
         RenderMenu();
         InputHook::Get().SetHdrHotkeys(g_Config.windowsHdrHotkey, g_Config.monitorHdrHotkey);
     }
-
-    const ULONGLONG now = GetTickCount64();
-    if (now - m_osdShowTime < kOsdDurationMs) {
-        RenderOSD();
-    }
-
-    if (now - m_muteOsdShowTime < kMuteDurationMs) {
-        RenderMuteOSD();
-    }
-
-    if (now - m_noticeShowTime < kNoticeDurationMs) {
-        RenderNotice();
-    }
-
-
-    if (now - m_trackShowTime < kTrackDurationMs) {
-        ImGui::SetNextWindowPos(ImVec2(ImGui::GetIO().DisplaySize.x - g_Config.osdOffsetX, ImGui::GetIO().DisplaySize.y - g_Config.osdOffsetY), ImGuiCond_Always, ImVec2(1.0f, 1.0f));
-        ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing;
-        
-        ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.02f, 0.02f, 0.05f, 0.85f));
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 12.0f);
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(15, 12));
-        
-        if (ImGui::Begin("TrackInfo", nullptr, flags)) {
-            if (fontNormal) ImGui::PushFont(fontNormal);
-            ImGui::TextColored(ImVec4(0.4f, 1.0f, 0.4f, 1.0f), "Now Playing:");
-            if (fontNormal) ImGui::PopFont();
-
-            ImGui::Spacing();
-
-            if (fontLarge) ImGui::PushFont(fontLarge);
-            ImGui::Text("%s", m_lastTrackName.c_str());
-            if (fontLarge) ImGui::PopFont();
-        }
-        ImGui::End();
-        
-        ImGui::PopStyleVar(2);
-        ImGui::PopStyleColor();
-    }
 }
 
-void UIManager::RenderOSD() {
-    ImGui::SetNextWindowPos(ImVec2(ImGui::GetIO().DisplaySize.x - g_Config.osdOffsetX, ImGui::GetIO().DisplaySize.y - g_Config.osdOffsetY), ImGuiCond_Always, ImVec2(1.0f, 1.0f));
-    ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing;
-    
-    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.02f, 0.02f, 0.05f, 0.85f));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 12.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(15, 12));
-    
-    if (ImGui::Begin("OSD", nullptr, flags)) {
-        if (fontLarge) ImGui::PushFont(fontLarge);
-        
-        std::string displayAppName = m_lastAppName;
-        size_t dotPos = displayAppName.find_last_of('.');
-        if (dotPos != std::string::npos) {
-            displayAppName = displayAppName.substr(0, dotPos);
-        }
-        
-        ImGui::Text("%s: %d%%", displayAppName.c_str(), (int)(m_lastVolume * 100.0f + 0.5f));
-        if (fontLarge) ImGui::PopFont();
-
-        ImGui::Spacing();
-
-        // Premium Progress Bar
-        ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(g_Config.barColor[0], g_Config.barColor[1], g_Config.barColor[2], g_Config.barColor[3]));
-        ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.2f, 0.2f, 0.2f, 0.5f));
-        ImGui::ProgressBar(m_lastVolume, ImVec2(200, 8), "");
-        ImGui::PopStyleColor(2);
-    }
-    ImGui::End();
-    
-    ImGui::PopStyleVar(2);
-    ImGui::PopStyleColor();
+// "My.App.exe" -> "My.App"
+static std::string AppDisplayName(const std::string& exeName) {
+    return exeName.substr(0, exeName.find_last_of('.')); // npos = all of it
 }
 
-void UIManager::RenderMuteOSD() {
-    // Position slightly above the volume OSD to avoid overlap
-    float yOffset = (float)g_Config.osdOffsetY;
-    // If the volume OSD is also showing, shift the mute OSD up
-    if (GetTickCount64() - m_osdShowTime < kOsdDurationMs) {
-        yOffset += 70.0f;
-    }
-    ImGui::SetNextWindowPos(ImVec2(ImGui::GetIO().DisplaySize.x - g_Config.osdOffsetX, ImGui::GetIO().DisplaySize.y - yOffset), ImGuiCond_Always, ImVec2(1.0f, 1.0f));
-    ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing;
+static std::string Percent(float volume) {
+    return std::to_string((int)(volume * 100.0f + 0.5f)) + "%";
+}
 
-    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.02f, 0.02f, 0.05f, 0.85f));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 12.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(15, 12));
+PopupContent UIManager::BuildPopup(unsigned kind) {
+    PopupContent popup;
+    popup.offsetX = g_Config.osdOffsetX;
+    popup.offsetY = g_Config.osdOffsetY;
+    popup.sizeNormal = g_Config.fontSizeNormal;
+    popup.sizeLarge = g_Config.fontSizeLarge;
+    std::copy(std::begin(g_Config.barColor), std::end(g_Config.barColor), popup.barColor.begin());
 
-    if (ImGui::Begin("MuteOSD", nullptr, flags)) {
-        if (fontLarge) ImGui::PushFont(fontLarge);
-
-        std::string displayAppName = m_lastMuteAppName;
-        size_t dotPos = displayAppName.find_last_of('.');
-        if (dotPos != std::string::npos) {
-            displayAppName = displayAppName.substr(0, dotPos);
-        }
-
+    std::lock_guard<std::mutex> lock(m_uiMutex);
+    if (kind == kUiOsd) {
+        popup.lines = { { ToWide(AppDisplayName(m_lastAppName) + ": " + Percent(m_lastVolume)), RGB(255, 255, 255), true } };
+        popup.bar = m_lastVolume;
+    } else if (kind == kUiTrack) {
+        popup.lines = { { L"Now Playing:", RGB(102, 255, 102) },
+                        { ToWide(m_lastTrackName), RGB(255, 255, 255), true, 8 } };
+    } else if (kind == kUiMute) {
+        // Sits above the volume OSD when both are up.
+        if (GetTickCount64() - m_osdShowTime < kOsdDurationMs) popup.offsetY += 70;
+        const std::string name = AppDisplayName(m_lastMuteAppName);
         if (m_lastMuteState) {
-            ImGui::TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f), "%s: MUTED", displayAppName.c_str());
+            popup.lines = { { ToWide(name + ": MUTED"), RGB(255, 77, 77), true } };
         } else {
-            ImGui::TextColored(ImVec4(0.3f, 1.0f, 0.5f, 1.0f), "%s: %d%%", displayAppName.c_str(), (int)(m_lastMuteVol * 100.0f + 0.5f));
+            popup.lines = { { ToWide(name + ": " + Percent(m_lastMuteVol)), RGB(77, 255, 128), true } };
+            popup.bar = m_lastMuteVol;
         }
-
-        if (fontLarge) ImGui::PopFont();
-
-        if (!m_lastMuteState) {
-            ImGui::Spacing();
-            ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(g_Config.barColor[0], g_Config.barColor[1], g_Config.barColor[2], g_Config.barColor[3]));
-            ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.2f, 0.2f, 0.2f, 0.5f));
-            ImGui::ProgressBar(m_lastMuteVol, ImVec2(200, 8), "");
-            ImGui::PopStyleColor(2);
+    } else if (kind == kUiNotice) {
+        // Top-centre, away from the bottom-right OSD stack: these are mode changes
+        // and reminders, which are meant to be noticed rather than glanced at.
+        popup.anchor = PopupContent::Anchor::TopCenter;
+        popup.offsetX = 0;
+        popup.offsetY = 40;
+        popup.padX = 18;
+        popup.padY = 14;
+        popup.backgroundAlpha = 0.88f;
+        const COLORREF color = m_noticeIsError ? RGB(255, 115, 89) : RGB(115, 217, 255);
+        for (size_t start = 0; start <= m_noticeText.size();) {
+            const size_t end = (std::min)(m_noticeText.find('\n', start), m_noticeText.size());
+            popup.lines.push_back({ ToWide(m_noticeText.substr(start, end - start)), color });
+            start = end + 1;
         }
     }
-    ImGui::End();
-
-    ImGui::PopStyleVar(2);
-    ImGui::PopStyleColor();
+    return popup;
 }
 
 // --- Settings-menu helpers -------------------------------------------------
@@ -772,28 +706,6 @@ void UIManager::RenderSwapTab() {
     ImGui::TextDisabled("Needs DDC/CI enabled in the monitor's own menu.");
 
     if (changed) g_Config.SaveDeferred();
-}
-
-void UIManager::RenderNotice() {
-    // Top-centre, away from the bottom-right OSD stack: these are mode changes
-    // and reminders, which are meant to be noticed rather than glanced at.
-    ImGui::SetNextWindowPos(ImVec2(ImGui::GetIO().DisplaySize.x * 0.5f, 40.0f), ImGuiCond_Always, ImVec2(0.5f, 0.0f));
-    ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing;
-
-    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.02f, 0.02f, 0.05f, 0.88f));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 12.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18, 14));
-
-    if (ImGui::Begin("QuickActionNotice", nullptr, flags)) {
-        if (fontNormal) ImGui::PushFont(fontNormal);
-        ImVec4 color = m_noticeIsError ? ImVec4(1.0f, 0.45f, 0.35f, 1.0f) : ImVec4(0.45f, 0.85f, 1.0f, 1.0f);
-        ImGui::TextColored(color, "%s", m_noticeText.c_str());
-        if (fontNormal) ImGui::PopFont();
-    }
-    ImGui::End();
-
-    ImGui::PopStyleVar(2);
-    ImGui::PopStyleColor();
 }
 
 void UIManager::RenderHdrTab() {

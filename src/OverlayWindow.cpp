@@ -10,9 +10,6 @@
 #include "Autostart.h"
 #include "QuickActions.h"
 #include "Perf.h"
-#ifdef SVM_PERF
-#include <imgui_internal.h>
-#endif
 
 #pragma comment(lib, "d3d11.lib")
 #include <shlobj.h>
@@ -90,35 +87,29 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg
 // Posted by RequestRedraw() purely to break the render loop out of its wait.
 #define WM_OVERLAY_WAKE (WM_APP + 1)
 
-// Frame pacing while frames are being drawn. The OSD is two lines of text and a
-// bar; 60 Hz is already more than it needs, and every blt-model Present copies a
-// full-screen buffer, so a low frame rate keeps what showing the OSD costs a
-// game down. Present() stays non-blocking (no vsync wait). (The keyboard hook
-// used to live on this thread too; it has its own thread now.)
+// Frame pacing while frames of the settings menu are being drawn. Every
+// blt-model Present copies a full-screen buffer, and 60 Hz is all a settings
+// menu needs. Present() stays non-blocking (no vsync wait).
 //
-// One exception (m_unpacedFrames): ImGui lays an auto-resizing window out
-// hidden on the frame it is first created, so the first time each popup
-// appears in a process (after every start and crash relaunch) nothing is
-// visible until frame two. That frame goes out at once instead of a frame
-// interval later - which, at GetTickCount64's ~15.6 ms resolution, was 16-47
-// ms. A returning popup is visible on its first frame (its window lives on in
-// the context across idle periods), so there the second frame costs nothing.
+// One exception (m_unpacedFrames): the first frame after the menu opens is
+// followed by the second at once. ImGui only lays things out properly on the
+// frame after they appear, and at GetTickCount64's ~15.6 ms resolution the
+// pause would be 16-47 ms.
 static const ULONGLONG kFrameIntervalMs = 16;
 
-// Frames drawn after anything on screen changes; after that the loop goes quiet
-// and the last presented frame simply stays up. One is not enough for ImGui: an
-// auto-resizing window is laid out hidden on the frame it appears, and one whose
-// text just grew is clipped for a frame before it re-fits. Three covers both
-// with one to spare.
+// Menu frames drawn after anything in it changes; after that the loop goes quiet
+// and the last presented frame simply stays up. One is not enough for ImGui: a
+// change to one widget can move the next, which only shows a frame later. Three
+// covers that with one to spare. (The popups are not ImGui and need exactly one
+// draw per change.)
 static const int kSettleFrames = 3;
 
 // With the settings menu open and nothing happening, it is still redrawn this
 // often so time-based text in it (the sample-rate countdown) stays current.
 static const ULONGLONG kMenuRefreshMs = 1000;
 
-// How long the overlay has to stay hidden before IdleCleanup runs: long enough
-// that a roller session's OSD coming and going does not resize the swapchain
-// back and forth every few seconds.
+// How long after the menu or the last popup went away IdleCleanup runs: long
+// enough not to come back every few seconds while the roller is in use.
 static const ULONGLONG kIdleCleanupDelayMs = 30000;
 
 // The first cleanup after startup only compacts the heap and trims the working
@@ -138,10 +129,37 @@ static const ULONG kTraySlowToleranceMs = 5000;
 // How soon to try again when a frame could not be drawn for want of a device.
 static const ULONGLONG kDeviceRetryMs = 2000;
 
+// Perf builds: closes the end-to-end timing of the popup a key press led to.
+static void PerfPopupShown([[maybe_unused]] unsigned kind) {
+#ifdef SVM_PERF
+    const LONGLONG now = Perf::Now();
+    if (const LONGLONG series = Perf::osdSeriesStart.load(); series && kind == UIManager::kUiOsd) {
+        const LONGLONG fire = Perf::osdFire.load(), showAt = Perf::osdShown.load();
+        if (!showAt) return; // an older OSD still up; this series has not shown yet
+        Perf::Write("E2E osd fromFirstTick=%.3f fromFire=%.3f fromShowOSD=%.3f rebuilt=%d",
+                    Perf::ToMs(now - series), fire ? Perf::ToMs(now - fire) : -1.0,
+                    Perf::ToMs(now - showAt), Perf::deviceRebuilt.load());
+        Perf::osdSeriesStart.store(0); Perf::osdFire.store(0); Perf::osdShown.store(0);
+        Perf::deviceRebuilt.store(0);
+    }
+    if (const LONGLONG track = Perf::trackStart.load(); track && kind == UIManager::kUiTrack) {
+        const LONGLONG showAt = Perf::trackShown.load();
+        if (!showAt) return;
+        Perf::Write("E2E track fromKey=%.3f fromShow=%.3f rebuilt=%d", Perf::ToMs(now - track),
+                    Perf::ToMs(now - showAt), Perf::deviceRebuilt.load());
+        Perf::trackStart.store(0); Perf::trackShown.store(0);
+        Perf::deviceRebuilt.store(0);
+    }
+#endif
+}
+
 OverlayWindow& OverlayWindow::Get() {
     static OverlayWindow instance;
     return instance;
 }
+
+OverlayWindow::OverlayWindow()
+    : m_popups{ { UIManager::kUiOsd }, { UIManager::kUiTrack }, { UIManager::kUiMute }, { UIManager::kUiNotice } } {}
 
 bool OverlayWindow::Create() {
     HINSTANCE hInst = GetModuleHandle(nullptr);
@@ -163,13 +181,10 @@ bool OverlayWindow::Create() {
 
     SetLayeredWindowAttributes(m_hwnd, RGB(0, 0, 0), 0, LWA_COLORKEY);
 
-    // No D3D device here. Nothing is drawn until the first popup, and the idle
-    // cleanup used to release a device created at startup 30 s later anyway,
-    // after it had pushed the startup peak working set past 40 MB. The first
-    // frame that needs one builds it (RenderFrame -> RecreateDevice), usually
-    // ahead of time via RequestPrewarm. A machine whose GPU cannot give us a
-    // device right now also no longer fails startup - and with it the keyboard
-    // hook (invariant #1); the overlay just retries when it has something to show.
+    // No D3D device here: only the settings menu needs one, and many sessions
+    // never open it. The first frame that does builds it (RenderFrame ->
+    // RecreateDevice). A machine whose GPU cannot give us a device right now
+    // also does not fail startup - and with it the keyboard hook (invariant #1).
 
     // Deliberately NOT shown here: the overlay is only made visible when there
     // is something to draw (SetOverlayVisible). A side effect is that it no
@@ -200,13 +215,10 @@ bool OverlayWindow::Create() {
     PERF_ONLY(Perf::Record("create.ImGuiInit", Perf::ToMs(Perf::Now() - perfImguiStart));)
 
     // Resolving the font family is a sweep of every installed font in the
-    // registry. Done now, at startup, so the first OSD does not pay for it;
-    // RebuildFonts reuses the answer for as long as fontFamily is unchanged.
+    // registry. Done now, at startup, so the first popup does not pay for it.
     {
         PERF_SCOPE("create.FindFontPath");
-        m_resolvedFontPath = FindFontPath(g_Config.fontFamily);
-        m_resolvedFontFamily = g_Config.fontFamily;
-        if (!UIManager::Get().IsMenuOpen()) UIManager::Get().ReleaseFontScan();
+        ResolvedFontPath();
     }
 
     // Re-add the tray icon if Explorer starts late at Windows logon or restarts
@@ -233,6 +245,18 @@ bool OverlayWindow::Create() {
     return true;
 }
 
+const std::string& OverlayWindow::ResolvedFontPath() {
+    if (g_Config.fontFamily != m_resolvedFontFamily) {
+        PERF_SCOPE("fonts.FindFontPath");
+        m_resolvedFontPath = FindFontPath(g_Config.fontFamily);
+        m_resolvedFontFamily = g_Config.fontFamily;
+        // The installed-font table has done its job. Only the settings menu's
+        // font picker needs it again, and that rebuilds it on demand.
+        if (!UIManager::Get().IsMenuOpen()) UIManager::Get().ReleaseFontScan();
+    }
+    return m_resolvedFontPath;
+}
+
 bool OverlayWindow::RebuildFonts(const std::string& previewName) {
     ImGuiIO& io = ImGui::GetIO();
     auto& ui = UIManager::Get();
@@ -240,19 +264,9 @@ bool OverlayWindow::RebuildFonts(const std::string& previewName) {
     ImGui_ImplDX11_InvalidateDeviceObjects();
     io.Fonts->Clear();
 
-    // Resolving a family name means a sweep of every installed font in the
-    // registry, and this runs on every wake from idle - so the answer is kept.
-    if (g_Config.fontFamily != m_resolvedFontFamily) {
-        PERF_SCOPE("fonts.FindFontPath");
-        m_resolvedFontPath = FindFontPath(g_Config.fontFamily);
-        m_resolvedFontFamily = g_Config.fontFamily;
-    }
-    const std::string& fontPath = m_resolvedFontPath;
-
-    // Only the two sizes anything is actually drawn with: every face in the
-    // atlas costs a full Cyrillic glyph range.
-    ui.fontNormal = SafeAddFont(io, fontPath, (float)g_Config.fontSizeNormal);
-    ui.fontLarge = SafeAddFont(io, fontPath, (float)g_Config.fontSizeLarge);
+    // Only the one size the menu is drawn with: every face in the atlas costs a
+    // full Cyrillic glyph range.
+    ui.fontNormal = SafeAddFont(io, ResolvedFontPath(), (float)g_Config.fontSizeNormal);
 
     ui.fontPreview = nullptr;
     if (!previewName.empty()) {
@@ -263,8 +277,6 @@ bool OverlayWindow::RebuildFonts(const std::string& previewName) {
     }
     m_previewFontName = ui.fontPreview ? previewName : std::string();
 
-    // The installed-font table has done its job. Only the settings menu's font
-    // picker needs it again, and that rebuilds it on demand.
     if (!ui.IsMenuOpen()) ui.ReleaseFontScan();
 
 #ifdef SVM_PERF
@@ -347,6 +359,9 @@ void OverlayWindow::Destroy() {
     }
     ImGui_ImplWin32_Shutdown();
     ImGui::DestroyContext();
+
+    for (Popup& popup : m_popups) popup.window.Destroy();
+    m_popupCanvas.Release();
 
     CleanupDeviceD3D();
     DestroyWindow(m_hwnd);
@@ -440,12 +455,17 @@ void OverlayWindow::OnDisplayChanged() {
     SetLayeredWindowAttributes(m_hwnd, RGB(0, 0, 0), 0, LWA_COLORKEY);
 
     if (m_isVisible) m_framesOwed = (std::max)(m_framesOwed, kSettleFrames);
+
+    // Popups are placed relative to the primary monitor too, and the console
+    // swap's own notice is up at exactly this moment.
+    for (Popup& popup : m_popups) popup.window.Invalidate();
+    m_popupsStale = true;
 }
 
 void OverlayWindow::SetOverlayVisible(bool visible) {
     if (m_isVisible == visible || !m_hwnd) return;
     m_isVisible = visible;
-    // SW_SHOWNOACTIVATE: the OSD must never pull focus out of whatever the user
+    // SW_SHOWNOACTIVATE: this must never pull focus out of whatever the user
     // is doing (a fullscreen game in particular).
     ShowWindow(m_hwnd, visible ? SW_SHOWNOACTIVATE : SW_HIDE);
 }
@@ -458,15 +478,6 @@ void OverlayWindow::RequestRedraw() {
 
     // Read once: the worker thread starts before Create() runs (see the startup
     // order in main.cpp), so this can legitimately be called with no window yet.
-    HWND hwnd = m_hwnd;
-    if (hwnd) PostMessageW(hwnd, WM_OVERLAY_WAKE, 0, 0);
-}
-
-void OverlayWindow::RequestPrewarm() {
-    if (m_deviceObjectsReady.load(std::memory_order_relaxed)) return;
-    // One wake per idle period, however many ticks arrive before the render
-    // thread gets to it.
-    if (m_prewarmRequested.exchange(true, std::memory_order_acq_rel)) return;
     HWND hwnd = m_hwnd;
     if (hwnd) PostMessageW(hwnd, WM_OVERLAY_WAKE, 0, 0);
 }
@@ -484,11 +495,34 @@ void OverlayWindow::UpdateClickability(bool clickable) {
     SetWindowLongPtrW(m_hwnd, GWL_EXSTYLE, exStyle);
 }
 
+void OverlayWindow::UpdatePopups(unsigned visible) {
+    m_popupsStale = false;
+    bool anyVisible = false, anyHidden = false;
+    for (Popup& popup : m_popups) {
+        if (visible & popup.kind) {
+            PopupContent content = UIManager::Get().BuildPopup(popup.kind);
+            content.fontPath = ResolvedFontPath();
+            if (popup.window.Show(m_popupCanvas, content)) PerfPopupShown(popup.kind);
+            else m_popupsStale = true; // try again on the next wake
+            anyVisible = true;
+        } else if (popup.window.IsVisible()) {
+            popup.window.Hide();
+            anyHidden = true;
+        }
+    }
+
+    // The last popup is gone. A deadline that is already running is only pushed
+    // back when there is no D3D device waiting for it: popups neither need the
+    // device nor should keep it alive after the menu has closed.
+    if (anyHidden && !anyVisible && (!m_idleCleanupAt || !m_dx11BackendReady))
+        m_idleCleanupAt = GetTickCount64() + kIdleCleanupDelayMs;
+}
+
 void OverlayWindow::RunLoop() {
     auto& ui = UIManager::Get();
 
-    // What the frames being drawn show, and the RequestRedraw() count they
-    // answer. Either one moving on means the screen is out of date.
+    // What is on screen, and the RequestRedraw() count it answers. Either one
+    // moving on means the screen is out of date.
     unsigned drawnMask = 0;
     unsigned drawnRequests = 0;
     bool done = false;
@@ -497,24 +531,18 @@ void OverlayWindow::RunLoop() {
         // Idle is this app's normal state, and so is an OSD that just sits
         // there until it times out: neither needs a single frame. The loop
         // therefore blocks until something actually changes - a window message,
-        // a RequestRedraw() wake, the next popup expiry - and only draws a few
-        // settle frames per change instead of 60 a second for as long as
-        // anything is up. Every DXGI blt-model Present copies a full-screen
-        // back buffer and makes DWM recompose the whole desktop, so this is
-        // most of what showing the OSD costs. The tray-refresh timer (5 s
-        // during a sample-rate countdown, 60 s otherwise) doubles as a
-        // backstop should a wake ever be missed.
+        // a RequestRedraw() wake, the next popup expiry - and only draws then:
+        // each popup once per change, the menu a few settle frames. The
+        // tray-refresh timer (5 s during a sample-rate countdown, 60 s
+        // otherwise) doubles as a backstop should a wake ever be missed.
         {
             const ULONGLONG now = GetTickCount64();
             auto until = [now](ULONGLONG at) { return at <= now ? 0 : (DWORD)(at - now); };
 
             DWORD timeout = INFINITE;
-            if (m_framesOwed > 0) {
-                timeout = until(m_nextFrameAt);
-            } else {
-                if (drawnMask) timeout = ui.MsUntilNextExpiry();
-                if (drawnMask & UIManager::kUiMenu) timeout = (std::min)(timeout, until(m_lastFrameAt + kMenuRefreshMs));
-            }
+            if (m_framesOwed > 0) timeout = until(m_nextFrameAt);
+            else if (drawnMask & UIManager::kUiMenu) timeout = until(m_lastFrameAt + kMenuRefreshMs);
+            if (drawnMask & ~UIManager::kUiMenu) timeout = (std::min)(timeout, ui.MsUntilNextExpiry());
             timeout = (std::min)(timeout, g_Config.MsUntilPendingSave());
             if (m_idleCleanupAt) timeout = (std::min)(timeout, until(m_idleCleanupAt));
 
@@ -547,27 +575,6 @@ void OverlayWindow::RunLoop() {
         // which wakes this loop: the tray timer follows it here.
         SyncTrayTimer();
 
-        // The worker expects a popup soon (RequestPrewarm). Building the device
-        // now overlaps its ~40 ms with the worker's audio work. If no popup
-        // follows (an isolated tick the debounce swallows, no tracked app
-        // playing), the idle cleanup must still come, or the device would stay
-        // alive for good.
-        if (m_prewarmRequested.exchange(false, std::memory_order_acq_rel) && !m_deviceObjectsReady) {
-            if (RecreateDevice() && EnsureSwapChain()) {
-                // The first Present on a fresh swapchain costs 10-15 ms (the
-                // driver sets up its layered-window staging surface). Paying it
-                // here, on a cleared frame while the window is still hidden,
-                // takes it out of the first visible frame.
-                PERF_SCOPE("prewarm.FirstPresent");
-                const float clear[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-                m_pd3dDeviceContext->OMSetRenderTargets(1, m_mainRenderTargetView.GetAddressOf(), nullptr);
-                m_pd3dDeviceContext->ClearRenderTargetView(m_mainRenderTargetView.Get(), clear);
-                const HRESULT hr = m_pSwapChain->Present(0, 0);
-                if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) m_deviceObjectsReady = false;
-            }
-            if (!m_isVisible) m_idleCleanupAt = GetTickCount64() + kIdleCleanupDelayMs;
-        }
-
         UpdateClickability(ui.IsMenuOpen());
 
         if (ui.ShouldReloadPreview()) {
@@ -582,23 +589,27 @@ void OverlayWindow::RunLoop() {
 
         const unsigned mask = ui.VisibleMask();
         const unsigned requests = m_redrawRequests.load(std::memory_order_acquire);
-        if (mask != drawnMask || requests != drawnRequests) {
-            // The installed-font table is only for the menu's font picker,
-            // which rebuilds it on demand.
-            if ((drawnMask & UIManager::kUiMenu) && !(mask & UIManager::kUiMenu)) ui.ReleaseFontScan();
+        const bool menuOpen = (mask & UIManager::kUiMenu) != 0;
+        const bool menuWasOpen = (drawnMask & UIManager::kUiMenu) != 0;
+        if (mask != drawnMask || requests != drawnRequests || m_popupsStale) {
+            // First, and without waiting for the menu's frame pacing.
+            UpdatePopups(mask & ~UIManager::kUiMenu);
 
-            // A popup that was not up before may be invisible on its first
-            // frame (see kFrameIntervalMs): no pause before the second.
-            if (mask & ~drawnMask) m_unpacedFrames = 1;
-
+            if (menuOpen) {
+                if (!menuWasOpen) m_unpacedFrames = 1; // see kFrameIntervalMs
+                m_framesOwed = (std::max)(m_framesOwed, kSettleFrames);
+            } else if (menuWasOpen) {
+                // The installed-font table is only for the menu's font picker,
+                // which rebuilds it on demand.
+                ui.ReleaseFontScan();
+                m_framesOwed = 1; // an empty one, before the window hides
+            }
             drawnMask = mask;
             drawnRequests = requests;
-            // Emptied: one frame clears the last popup before the window hides.
-            m_framesOwed = (std::max)(m_framesOwed, mask ? kSettleFrames : 1);
         }
 
         const ULONGLONG now = GetTickCount64();
-        if (mask & UIManager::kUiMenu) {
+        if (menuOpen) {
             // ImGui answers input a frame later (hover, clicks, popups opening),
             // and a focused text field blinks its cursor, which needs frames for
             // as long as it is focused.
@@ -608,10 +619,13 @@ void OverlayWindow::RunLoop() {
         }
 
         if (m_framesOwed > 0 && now >= m_nextFrameAt) {
-            const bool hasContent = (mask != 0);
+            const bool hasContent = menuOpen;
             if (!hasContent && !m_isVisible) {
                 m_framesOwed = 0; // nothing on screen to clear
             } else if (RenderFrame(hasContent)) {
+                // The menu edits the popups' position, colour and font: let one
+                // that is up follow along (a no-op when nothing changed).
+                if (mask & ~UIManager::kUiMenu) UpdatePopups(mask & ~UIManager::kUiMenu);
                 --m_framesOwed;
                 m_lastFrameAt = now;
                 if (m_unpacedFrames > 0) {
@@ -629,9 +643,9 @@ void OverlayWindow::RunLoop() {
                 if (!hasContent) m_framesOwed = 0;
             }
 
-            // Nothing left on screen. The frame just drawn was the empty one
-            // that clears the last OSD, so the window can now drop out of the
-            // compositor until there is something to show again.
+            // The menu is closed. The frame just drawn was the empty one that
+            // clears it, so the window can now drop out of the compositor until
+            // it is opened again.
             if (!hasContent && m_framesOwed == 0 && m_isVisible) {
                 SetOverlayVisible(false);
                 m_idleCleanupAt = now + kIdleCleanupDelayMs;
@@ -687,29 +701,6 @@ bool OverlayWindow::RenderFrame(bool hasContent) {
         Perf::Write("F newframe=%.3f ui=%.3f draw=%.3f present=%.3f total=%.3f content=%d",
                     Perf::ToMs(perfT1 - perfT0), Perf::ToMs(perfT2 - perfT1), Perf::ToMs(perfT3 - perfT2),
                     Perf::ToMs(perfT4 - perfT3), Perf::ToMs(perfT4 - perfFrameStart), hasContent ? 1 : 0);
-        // End-to-end: the first presented frame on which the popup is really
-        // drawn (ImGui lays an auto-resizing window out hidden on its first frame).
-        auto shown = [](const char* name) {
-            ImGuiWindow* w = ImGui::FindWindowByName(name);
-            return w && w->Active && !w->Hidden;
-        };
-        const LONGLONG series = Perf::osdSeriesStart.load();
-        if (series && shown("OSD")) {
-            const LONGLONG fire = Perf::osdFire.load(), showAt = Perf::osdShown.load();
-            Perf::Write("E2E osd fromFirstTick=%.3f fromFire=%.3f fromShowOSD=%.3f rebuilt=%d",
-                        Perf::ToMs(perfT4 - series), fire ? Perf::ToMs(perfT4 - fire) : -1.0,
-                        showAt ? Perf::ToMs(perfT4 - showAt) : -1.0, Perf::deviceRebuilt.load());
-            Perf::osdSeriesStart.store(0); Perf::osdFire.store(0); Perf::osdShown.store(0);
-            Perf::deviceRebuilt.store(0);
-        }
-        const LONGLONG track = Perf::trackStart.load();
-        if (track && shown("TrackInfo")) {
-            const LONGLONG showAt = Perf::trackShown.load();
-            Perf::Write("E2E track fromKey=%.3f fromShow=%.3f rebuilt=%d", Perf::ToMs(perfT4 - track),
-                        showAt ? Perf::ToMs(perfT4 - showAt) : -1.0, Perf::deviceRebuilt.load());
-            Perf::trackStart.store(0); Perf::trackShown.store(0);
-            Perf::deviceRebuilt.store(0);
-        }
     }
 #endif
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
@@ -729,28 +720,28 @@ void OverlayWindow::IdleCleanup() {
     if (m_isVisible) return;
     PERF_LOG("S idle_cleanup");
 
-    // Nothing draws while the overlay is hidden, so the whole D3D device goes,
-    // and with it the swapchain and everything ImGui's DX11 backend holds. The
-    // device is most of what this app costs at rest. Measured on this machine
-    // (AMD, 2560x1440): ~47 MB of committed memory, ~36 MB of GPU memory (the
-    // back buffer, plus a window-sized present staging surface the driver
-    // caches for layered windows), 7 driver threads and ~800 handles. Releasing
-    // only the swapchain, or asking the driver to IDXGIDevice3::Trim(), gave
-    // back the back buffer and nothing else.
+    // Nothing but the menu uses the D3D device, so with the menu closed all of
+    // it goes, and with it the swapchain and everything ImGui's DX11 backend
+    // holds. Measured on this machine (AMD, 2560x1440): ~47 MB of committed
+    // memory, ~36 MB of GPU memory (the back buffer, plus a window-sized present
+    // staging surface the driver caches for layered windows), 7 driver threads
+    // and ~800 handles. Releasing only the swapchain, or asking the driver to
+    // IDXGIDevice3::Trim(), gave back the back buffer and nothing else.
     //
-    // The next frame that shows something rebuilds it all (RenderFrame ->
-    // RecreateDevice): ~45 ms, once per idle period. That is only acceptable
-    // because the keyboard hook has its own thread now - on this thread it
-    // would have held up every key press on the system for that long.
+    // Opening the menu again rebuilds it all (RenderFrame -> RecreateDevice),
+    // ~45 ms. That is only acceptable because the keyboard hook has its own
+    // thread now - on this thread it would have held up every key press on the
+    // system for that long.
     if (m_dx11BackendReady) {
         ImGui_ImplDX11_Shutdown();
         m_dx11BackendReady = false;
     }
     m_deviceObjectsReady = false;
     CleanupDeviceD3D();
+    m_popupCanvas.Release();
 
     // Hand freed heap blocks back to the OS, then drop the pages this process
-    // only touches while drawing (the D3D driver, ImGui, the font atlas
+    // only touches while drawing (GDI, the D3D driver, ImGui, the font atlas
     // builder). Anything touched again comes back as a cheap soft fault - the
     // keyboard hook's code included, which the next keystroke anywhere pulls
     // straight back in.

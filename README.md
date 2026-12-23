@@ -2,7 +2,7 @@
 
 A lightweight C++ utility for Windows designed to fix buggy, overly-sensitive volume scroll wheels (specifically tailored for the **XPG Summoner** keyboard) and provide a customizable, sleek On-Screen Display (OSD) overlay.
 
-Built with C++20, DirectX 11, and Dear ImGui.
+Built with C++20 and the Win32 API; the settings menu uses DirectX 11 and Dear ImGui.
 
 ---
 
@@ -22,7 +22,7 @@ Built with C++20, DirectX 11, and Dear ImGui.
 ## Features
 
 - **Volume Roller Debouncing**: Solves the issue where physical volume wheels send chaotic, rapid volume-up/down events. Custom threshold and time windows filter out spikes.
-- **Custom OSD Overlay**: Sleek, modern, hardware-accelerated OSD built with DirectX 11 that shows up when the volume changes.
+- **Custom OSD Overlay**: Sleek, modern, translucent OSD that shows up when the volume changes. It is a small native window that needs no graphics device of its own.
 - **Application-Specific Controls**: Configurable to adjust volume only for specific media applications or the system master volume.
 - **Interactive Menu**: Toggle on-screen settings menu with a hotkey (default: `F8`) to customize:
   - Volume scroll step sizes (normal and large/shift steps).
@@ -44,7 +44,7 @@ Built with C++20, DirectX 11, and Dear ImGui.
 1. **Low-level Keyboard Hook**: Intercepts `VK_VOLUME_UP`, `VK_VOLUME_DOWN`, and `VK_VOLUME_MUTE` key messages at the OS level.
 2. **Debounce Logic**: Groups consecutive volume ticks within a microsecond window (e.g., 200ms) and filters out noise based on the configured threshold.
 3. **WASAPI Audio Engine**: Interfaces with Windows Core Audio APIs (`IAudioEndpointVolume`, `ISimpleAudioVolume`) to adjust system and application volumes smoothly.
-4. **DirectX 11 ImGui Overlay**: Renders a click-through, transparent overlay window.
+4. **OSD and Settings Menu**: The OSD popups are lightweight click-through layered windows; the settings menu is a DirectX 11 / Dear ImGui overlay whose graphics device exists only while the menu is in use.
 
 ---
 
